@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Neural Nexus - UFO Refined</title>
+    <style>
+        body { margin: 0; background: #000; overflow: hidden; font-family: 'Courier New', monospace; }
+        canvas { display: block; }
+        #ui { position: absolute; top: 20px; left: 20px; color: #0FF; font-size: 18px; text-shadow: 0 0 10px #0FF; pointer-events: none; z-index: 20; }
+        #status-msg { position: absolute; top: 40%; width: 100%; text-align: center; color: #F0F; font-size: 40px; font-weight: bold; text-shadow: 0 0 20px #F0F; opacity: 0; transition: opacity 0.5s; pointer-events: none; z-index: 30; }
+        body::after { content: " "; position: absolute; top: 0; left: 0; bottom: 0; right: 0; background: linear-gradient(rgba(18, 16, 16, 0) 50%, rgba(0, 0, 0, 0.15) 50%), linear-gradient(90deg, rgba(255, 0, 0, 0.02), rgba(0, 255, 0, 0.01), rgba(0, 0, 255, 0.02)); background-size: 100% 4px, 3px 100%; pointer-events: none; z-index: 10; }
+    </style>
+</head>
+<body>
+<div id="ui">SCORE: 00000 | LIVES: 3<br>HI-SCORE: <span id="hi">00000</span></div>
+<div id="status-msg">SECTOR CLEAR</div>
+<canvas id="gameCanvas"></canvas>
+
+<script>
+    const SIM_SPEED = 0.85, COLLISION_BUFFER = 6, MAX_ENEMY_SHOTS = 2, SHOT_COOLDOWN = 100, BULLET_SPEED = 9 * SIM_SPEED;
+    const canvas = document.getElementById('gameCanvas'), ctx = canvas.getContext('2d');
+    const hiEl = document.getElementById('hi'), uiEl = document.getElementById('ui'), statusEl = document.getElementById('status-msg');
+    canvas.width = window.innerWidth; canvas.height = window.innerHeight;
+
+    let score = 0, hiScore = localStorage.getItem('hiScore') || 5000, lives = 3;
+    let player = { x: canvas.width/2, y: canvas.height - 80, w: 32, h: 20, vx: 0, targetX: canvas.width/2, huntTimer: 0, lockedTarget: null };
+    let aliens = [], bullets = [], alienBullets = [], stars = [], shields = [];
+    let ufo = null; // RESTORED UFO VARIABLE
+    let direction = 1, moveTimer = 0, globalFireTimer = 0, shake = 0, gameOverSequence = false, hyperSpace = 0;
+
+    function initStars() { stars = []; for (let i = 0; i < 100; i++) stars.push({ x: Math.random()*canvas.width, y: Math.random()*canvas.height, size: Math.random()*2, speed: (Math.random()*0.5 + 0.1)*SIM_SPEED, opacity: Math.random()*0.5 + 0.1 }); }
+    function initShields() { shields = []; for (let i = 0; i < 4; i++) { let startX = (canvas.width / 5) * (i + 1) - 45; for (let r = 0; r < 3; r++) { for (let c = 0; c < 6; c++) { shields.push({ x: startX + c*15, y: canvas.height - 180 + r*15, w: 12, h: 12, hp: 3 }); } } } }
+    function initAliens() { aliens = []; for (let r = 0; r < 4; r++) { for (let c = 0; c < 10; c++) { let type = r === 0 ? 0 : (r < 3 ? 1 : 2); aliens.push({ id: Math.random(), x: c * 60 + 100, y: r * 50 + 100, w: 32, h: 24, type: type, state: 'marching', originY: r * 50 + 100 }); } } showStatus("WAVE INCOMING", "#39ff14"); }
+    function showStatus(txt, color = "#F0F") { statusEl.innerText = txt; statusEl.style.color = color; statusEl.style.opacity = 1; setTimeout(() => statusEl.style.opacity = 0, 2000); }
+    function checkCollision(a, b, isPlayer = false) { let buffer = isPlayer ? COLLISION_BUFFER : 0; return a.x+buffer < b.x+(b.w||3) && a.x+(a.w||3)-buffer > b.x && a.y+buffer < b.y+(b.h||10) && a.y+(a.h||10)-buffer > b.y; }
+
+    function drawSprite(x, y, type, color, state) {
+        ctx.fillStyle = (state === 'diving') ? '#FF3131' : color;
+        ctx.shadowBlur = 8; ctx.shadowColor = ctx.fillStyle;
+        const p = 4;
+        if (type === 0) { ctx.fillRect(x+2*p, y, 4*p, p); ctx.fillRect(x+p, y+p, 6*p, p); ctx.fillRect(x, y+2*p, 8*p, p); ctx.fillRect(x, y+3*p, 2*p, p); ctx.fillRect(x+6*p, y+3*p, 2*p, p); }
+        else if (type === 1) { ctx.fillRect(x+p, y, 2*p, p); ctx.fillRect(x+5*p, y, 2*p, p); ctx.fillRect(x+2*p, y+p, 4*p, p); ctx.fillRect(x, y+2*p, 8*p, p); ctx.fillRect(x+p, y+3*p, p, p); ctx.fillRect(x+3*p, y+3*p, 2*p, p); ctx.fillRect(x+6*p, y+3*p, p, p); }
+        else { ctx.fillRect(x+3*p, y, 2*p, p); ctx.fillRect(x+2*p, y+p, 4*p, p); ctx.fillRect(x+p, y+2*p, 6*p, p); ctx.fillRect(x, y+3*p, p, p); ctx.fillRect(x+2*p, y+3*p, p, p); ctx.fillRect(x+5*p, y+3*p, p, p); ctx.fillRect(x+7*p, y+3*p, p, p); }
+        ctx.shadowBlur = 0;
+    }
+
+    function update() {
+        if (gameOverSequence) return;
+        if (hyperSpace > 0) { hyperSpace -= SIM_SPEED; if (hyperSpace <= 0) { hyperSpace = 0; initAliens(); } return; }
+        if (shake > 0) shake -= SIM_SPEED;
+        if (globalFireTimer > 0) globalFireTimer -= SIM_SPEED;
+
+        // --- UFO SPAWN & MOVEMENT ---
+        if (!ufo && Math.random() < 0.001) { // 0.1% chance per frame
+            ufo = { x: -60, y: 50, w: 48, h: 20, speed: 4 * SIM_SPEED };
+            showStatus("UFO DETECTED", "#FF0");
+        }
+        if (ufo) {
+            ufo.x += ufo.speed;
+            if (ufo.x > canvas.width + 60) ufo = null;
+        }
+
+        // --- PLAYER AI ---
+        let incoming = alienBullets.filter(b => Math.abs(b.x - (player.x + player.w/2)) < 60 && b.y > canvas.height - 300);
+        if (incoming.length > 0) {
+            player.targetX = incoming[0].x > (player.x + player.w/2) ? player.x - 100 : player.x + 100;
+            player.lockedTarget = null;
+        } else if (aliens.length > 0) {
+            player.huntTimer -= SIM_SPEED;
+            if (player.huntTimer <= 0 || !player.lockedTarget || !aliens.find(a => a.id === player.lockedTarget.id)) {
+                let divers = aliens.filter(a => a.state === 'diving');
+                player.lockedTarget = (ufo && Math.random() > 0.5) ? ufo : (divers.length > 0 ? divers[0] : aliens[Math.floor(Math.random() * aliens.length)]);
+                player.huntTimer = 60;
+            }
+            if (player.lockedTarget) {
+                let timeToImpact = (player.y - player.lockedTarget.y) / BULLET_SPEED;
+                let alienVelX = (player.lockedTarget === ufo) ? ufo.speed : ((player.lockedTarget.state === 'diving') ? Math.cos(player.lockedTarget.y / 30) * 10 : direction * (10 / Math.max(6, (aliens.length/40)*45)));
+                player.targetX = player.lockedTarget.x + (alienVelX * timeToImpact);
+            }
+        }
+
+        player.vx = (player.vx + (player.targetX - player.x) * (0.08 * SIM_SPEED)) * (1 - (0.12 * SIM_SPEED));
+        player.x += player.vx * SIM_SPEED;
+        player.x = Math.max(50, Math.min(canvas.width - 50 - player.w, player.x));
+        if (Math.random() < (0.12 * SIM_SPEED)) bullets.push({ x: player.x + player.w/2, y: player.y });
+
+        // --- ALIEN SWARM ---
+        moveTimer += SIM_SPEED;
+        let marchSpeed = Math.max(6, (aliens.length / 40) * 45);
+        if (moveTimer > marchSpeed) {
+            let hitEdge = false;
+            aliens.forEach(a => { if (a.state === 'marching') { a.x += 10 * direction; if (a.x > canvas.width - 60 || a.x < 60) hitEdge = true; } });
+            if (hitEdge) { direction *= -1; aliens.forEach(a => { if (a.state === 'marching') a.y += 20; }); }
+            moveTimer = 0;
+        }
+
+        aliens.forEach(a => {
+            if (a.state === 'diving') { a.y += 5.5 * SIM_SPEED; a.x += Math.sin(a.y / 30) * 10; if (a.y > canvas.height) { a.y = -50; a.state = 'returning'; } if (checkCollision(player, a, true)) playerHit(); }
+            if (a.state === 'returning') { a.y += 4 * SIM_SPEED; if (a.y >= a.originY) { a.y = a.originY; a.state = 'marching'; } }
+            if (Math.random() < 0.005 && alienBullets.length < MAX_ENEMY_SHOTS && globalFireTimer <= 0) { alienBullets.push({ x: a.x + 15, y: a.y + 20 }); globalFireTimer = SHOT_COOLDOWN; }
+        });
+
+        // --- COLLISIONS ---
+        bullets.forEach((b, bi) => {
+            b.y -= BULLET_SPEED;
+            aliens.forEach((a, ai) => { if (checkCollision(a, b)) { score += 20; aliens.splice(ai, 1); bullets.splice(bi, 1); } });
+            if (ufo && checkCollision(ufo, b)) { score += 500; ufo = null; bullets.splice(bi, 1); showStatus("UFO DOWN", "#FF0"); }
+            shields.forEach((s, si) => { if (checkCollision(s, b)) { s.hp--; bullets.splice(bi, 1); if(s.hp<=0) shields.splice(si,1); } });
+        });
+
+        alienBullets.forEach((ab, abi) => { 
+            ab.y += 4.5 * SIM_SPEED; 
+            if (checkCollision(player, ab, true)) { alienBullets.splice(abi, 1); playerHit(); }
+            shields.forEach((s, si) => { if (checkCollision(s, ab)) { s.hp--; alienBullets.splice(abi, 1); if(s.hp<=0) shields.splice(si,1); } });
+        });
+
+        bullets = bullets.filter(b => b.y > 0); alienBullets = alienBullets.filter(b => b.y < canvas.height);
+        if (aliens.length === 0 && !gameOverSequence && hyperSpace === 0) { score += 2000; hyperSpace = 120; showStatus("SECTOR CLEAR", "#0FF"); }
+        uiEl.innerHTML = `SCORE: ${score.toString().padStart(5, '0')} | LIVES: ${lives}<br>HI-SCORE: ${hiScore.toString().padStart(5, '0')}`;
+    }
+
+    function playerHit() {
+        shake = 20; lives--;
+        if (lives <= 0) {
+            showStatus("CRITICAL FAILURE", "#FF3131"); gameOverSequence = true;
+            setTimeout(() => { if (score > hiScore) { hiScore = score; localStorage.setItem('hiScore', hiScore); hiEl.innerText = hiScore.toString().padStart(5, '0'); } score = 0; lives = 3; gameOverSequence = false; initAliens(); initShields(); }, 3000);
+        } else { showStatus("SYSTEM BREACH", "#FF3131"); alienBullets = []; }
+    }
+
+    function draw() {
+        ctx.fillStyle = 'black'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+        stars.forEach(s => { ctx.fillStyle = `rgba(255, 255, 255, ${s.opacity})`; let h = (hyperSpace > 0) ? s.speed * 50 : s.size; ctx.fillRect(s.x, s.y, s.size, h); s.y += (hyperSpace > 0) ? s.speed * 20 : s.speed; if (s.y > canvas.height) { s.y = 0; s.x = Math.random()*canvas.width; } });
+        if (gameOverSequence) { ctx.fillStyle = "#39ff14"; ctx.font = "12px monospace"; for(let i=0; i<30; i++) ctx.fillText(Math.random().toString(2), Math.random()*canvas.width, Math.random()*canvas.height); return; }
+        
+        ctx.save();
+        if (shake > 0) ctx.translate(Math.random()*10 - 5, Math.random()*10 - 5);
+        shields.forEach(s => { ctx.fillStyle = `rgba(0, 255, 128, ${s.hp/3})`; ctx.fillRect(s.x, s.y, s.w, s.h); });
+
+        // --- DRAW PLAYER ---
+        ctx.fillStyle = '#00f3ff'; ctx.fillRect(player.x, player.y + 10, player.w, 10); ctx.fillRect(player.x + 12, player.y, 6, 10);
+        
+        // --- DRAW ALIENS ---
+        const colors = ["#ff00ff", "#39ff14", "#ffff00"];
+        aliens.forEach(a => { drawSprite(a.x, a.y, a.type, colors[a.type], a.state); });
+
+        // --- DRAW UFO (YELLOW) ---
+        if (ufo) {
+            ctx.fillStyle = '#FF0';
+            ctx.shadowBlur = 15; ctx.shadowColor = '#FF0';
+            ctx.fillRect(ufo.x, ufo.y, ufo.w, ufo.h);
+            ctx.shadowBlur = 0;
+        }
+
+        ctx.fillStyle = '#FFF'; bullets.forEach(b => ctx.fillRect(b.x, b.y, 2, 8));
+        ctx.fillStyle = '#FF3131'; alienBullets.forEach(b => ctx.fillRect(b.x, b.y, 3, 12));
+        ctx.restore();
+    }
+
+    function loop() { update(); draw(); requestAnimationFrame(loop); }
+    initStars(); initAliens(); initShields(); loop();
+</script>
+</body>
+</html>

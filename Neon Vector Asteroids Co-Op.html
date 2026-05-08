@@ -1,0 +1,992 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Neon Vector Asteroids Wallpaper — Co‑Op</title>
+<style>
+  :root{ --bg: #000; }
+  html, body { margin:0; height:100%; background:var(--bg); overflow:hidden; }
+  canvas { display:block; width:100vw; height:100vh; will-change:transform; }
+</style>
+</head>
+<body>
+<canvas id="wall"></canvas>
+<script>
+/* ============================================================
+   Neon Vector Asteroids Wallpaper — Co‑Op (Consolas)
+   - Two autonomous AI ships (Ship1 & Ship2), separate scores
+   - Cooperative target selection, formation steering, avoidance
+   - Color cycling (optional), additive neon glow
+   - Lively Configure integration via livelyPropertyListener
+   ============================================================ */
+
+/* ---------- Config ---------- */
+const CONFIG = {
+  colors: {
+    ship1: "#57f9ff",   // cyan for Ship1
+    ship2: "#ff6df0",   // magenta for Ship2
+    thruster1: "#00ffc3",
+    thruster2: "#ff8eea",
+    bullet: "#fffd7f",
+    asteroid: "#f96aff",
+    saucer: "#ff7b7b",
+    powerup: "#7fff7f",
+    hudPrimary: "#c3f0ff",
+    hudGlow: "#6df0ff",
+    starsA: "#204e7a",
+    starsB: "#133a5e",
+  },
+  colorCycle: {
+    enabled: true,
+    degPerSec: 6,         // hue rotation speed
+    clampS: null,         // fix saturation (0..100) or null for original
+    clampL: null,         // fix lightness (0..100) or null for original
+    starsDynamic: false   // keep star colors static for contrast
+  },
+  glow: {
+    enabled: true,
+    blur: 12,
+    bigBlur: 24,
+    alpha: 0.95,
+    composite: "lighter"
+  },
+  spawn: {
+    asteroidInitial: 10,
+    asteroidMax: 24,
+    asteroidSmallSplit: 2,
+    saucerEveryMs: 16000,
+    powerupEveryMs: 26000,
+    powerupMax: 4
+  },
+  speeds: {
+    shipTurn: 0.045,
+    shipThrust: 0.045,
+    shipMaxSpeed: 5.9,
+    bulletSpeed: 8.0,
+    asteroidBaseSpeed: 1.6,
+    saucerSpeed: 2.2,
+    saucerBulletSpeed: 6.2
+  },
+  limits: {
+    bulletRateMs: 320,
+    bulletLifeMs: 2600,
+    particlesPerExplode: 18,
+    maxParticles: 180
+  },
+  hud: {
+    fontFamily: `Consolas, "Lucida Console", Monaco, monospace`,
+    fontPx: 18,
+    time24h: true,
+    margin: 18,
+    hudGlowFactor: 0.40 // softer HUD bloom
+  },
+  perf: {
+    targetFPS: 60,
+    reduceWhenHidden: true
+  },
+  shipRules: {
+    radius: 12,
+    invulnerableMs: 1800,
+    scorePenalty: 150,
+    avoidanceRadius: 120,
+    avoidanceStrength: 0.04
+  },
+  ai: {
+    samples: 24,             // heading candidates
+    lookaheadPx: 220,        // hazard ray length
+    targetBias: 1.0,         // keep near desired heading
+    hazardWeight: 1.6,       // obstacle penalty
+    bulletHazardWeight: 2.2, // extra penalty for saucer shots
+    fireAngleTolerance: 0.25,// radians
+    fireLead: true
+  },
+  coop: {
+    formationStrength: 0.6,  // steer apart when too close
+    formationMinDist: 70,    // start bias if ships closer than this
+  },
+  difficulty: "Normal" // Easy | Normal | Hard (affects hazard & spawns)
+};
+
+/* ---------- Utilities ---------- */
+const TAU = Math.PI * 2;
+const rand = (min=0, max=1)=>Math.random()*(max-min)+min;
+const randi = (min, max)=>Math.floor(rand(min, max+1));
+const clamp = (v, lo, hi)=>Math.max(lo, Math.min(hi, v));
+function now(){ return performance.now(); }
+
+/* Color helpers */
+function hexToHSL(hex){
+  hex = hex.replace('#','');
+  let r = parseInt(hex.substring(0,2),16)/255;
+  let g = parseInt(hex.substring(2,4),16)/255;
+  let b = parseInt(hex.substring(4,6),16)/255;
+  const max = Math.max(r,g,b), min = Math.min(r,g,b);
+  let h, s, l = (max+min)/2;
+  if (max === min) { h = s = 0; }
+  else {
+    const d = max - min;
+    s = l > 0.5 ? d/(2 - max - min) : d/(max + min);
+    switch(max){
+      case r: h = (g - b) / d + (g < b ? 6 : 0); break;
+      case g: h = (b - r) / d + 2; break;
+      case b: h = (r - g) / d + 4; break;
+    }
+    h = h / 6;
+  }
+  return { h: h*360, s: s*100, l: l*100 };
+}
+function hslToHex(h,s,l){
+  h = ((h%360)+360)%360; s = clamp(s,0,100); l = clamp(l,0,100);
+  s/=100; l/=100;
+  const c = (1 - Math.abs(2*l - 1)) * s;
+  const x = c * (1 - Math.abs((h/60)%2 - 1));
+  const m = l - c/2;
+  let r=0,g=0,b=0;
+  if (0 <= h && h < 60) { r=c; g=x; b=0; }
+  else if (60 <= h && h < 120) { r=x; g=c; b=0; }
+  else if (120 <= h && h < 180) { r=0; g=c; b=x; }
+  else if (180 <= h && h < 240) { r=0; g=x; b=c; }
+  else if (240 <= h && h < 300) { r=x; g=0; b=c; }
+  else { r=c; g=0; b=x; }
+  const to255 = v => clamp(Math.round((v+m)*255),0,255);
+  const hex2 = v => v.toString(16).padStart(2,'0');
+  return `#${hex2(to255(r))}${hex2(to255(g))}${hex2(to255(b))}`;
+}
+function rotateHueHex(hex, deg, clampS=null, clampL=null){
+  const {h,s,l} = hexToHSL(hex);
+  const hh = h + deg;
+  const ss = clampS !== null ? clampS : s;
+  const ll = clampL !== null ? clampL : l;
+  return hslToHex(hh, ss, ll);
+}
+
+/* ---------- Canvas setup ---------- */
+const canvas = document.getElementById('wall');
+const ctx = canvas.getContext('2d', { alpha: false });
+
+let DPR = 1, W = 800, H = 600;
+function resize(){
+  DPR = window.devicePixelRatio || 1;
+  W = Math.floor(window.innerWidth);
+  H = Math.floor(window.innerHeight);
+  canvas.width = Math.floor(W * DPR);
+  canvas.height = Math.floor(H * DPR);
+  canvas.style.width = W + "px";
+  canvas.style.height = H + "px";
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+  ctx.imageSmoothingEnabled = false;
+}
+window.addEventListener('resize', () => { resize(); initStars(); });
+resize();
+
+/* ---------- Dynamic palette ---------- */
+let COLORS = {...CONFIG.colors};
+function updatePalette(tMs){
+  if (!CONFIG.colorCycle.enabled){
+    COLORS = {...CONFIG.colors};
+    return;
+  }
+  const offset = (tMs/1000) * CONFIG.colorCycle.degPerSec;
+  const S = CONFIG.colorCycle.clampS;
+  const L = CONFIG.colorCycle.clampL;
+
+  // rotate everything coherently; ship colors separate so HUD matches
+  COLORS.ship1    = rotateHueHex(CONFIG.colors.ship1,    offset, S, L);
+  COLORS.ship2    = rotateHueHex(CONFIG.colors.ship2,    offset, S, L);
+  COLORS.thruster1= rotateHueHex(CONFIG.colors.thruster1,offset, S, L);
+  COLORS.thruster2= rotateHueHex(CONFIG.colors.thruster2,offset, S, L);
+  COLORS.bullet   = rotateHueHex(CONFIG.colors.bullet,   offset, S, L);
+  COLORS.asteroid = rotateHueHex(CONFIG.colors.asteroid, offset, S, L);
+  COLORS.saucer   = rotateHueHex(CONFIG.colors.saucer,   offset, S, L);
+  COLORS.powerup  = rotateHueHex(CONFIG.colors.powerup,  offset, S, L);
+  COLORS.hudPrimary = rotateHueHex(CONFIG.colors.hudPrimary, offset*0.6, S, L);
+  COLORS.hudGlow    = rotateHueHex(CONFIG.colors.hudGlow,    offset*0.6, S, L);
+
+  if (CONFIG.colorCycle.starsDynamic){
+    COLORS.starsA = rotateHueHex(CONFIG.colors.starsA, offset*0.3, S, L);
+    COLORS.starsB = rotateHueHex(CONFIG.colors.starsB, offset*0.3, S, L);
+  } else {
+    COLORS.starsA = CONFIG.colors.starsA;
+    COLORS.starsB = CONFIG.colors.starsB;
+  }
+}
+
+/* ---------- Starfield ---------- */
+const stars = [];
+function initStars(){
+  stars.length = 0;
+  const count = Math.floor((W*H)/9000);
+  for(let i=0;i<count;i++){
+    stars.push({
+      x: rand(0, W), y: rand(0, H),
+      r: rand(0.6, 1.6),
+      tw: rand(0.3, 0.9),
+      phase: rand(0, TAU),
+      useB: Math.random() < 0.5
+    });
+  }
+}
+initStars();
+
+/* ---------- Vector helpers ---------- */
+class Vec {
+  constructor(x=0,y=0){ this.x=x; this.y=y; }
+  add(v){ this.x+=v.x; this.y+=v.y; return this; }
+  sub(v){ this.x-=v.x; this.y-=v.y; return this; }
+  scale(s){ this.x*=s; this.y*=s; return this; }
+  len(){ return Math.hypot(this.x, this.y); }
+  norm(){ const l=this.len()||1; this.x/=l; this.y/=l; return this; }
+  copy(){ return new Vec(this.x, this.y); }
+  static fromAngle(a, m=1){ return new Vec(Math.cos(a)*m, Math.sin(a)*m); }
+}
+
+/* ---------- Entities ---------- */
+const bullets = [];
+const asteroids = [];
+const saucers = [];
+const particles = [];
+const powerups = [];
+
+let lastSaucerAt = 0;
+let lastPowerupAt = 0;
+
+function makeShip(baseX, baseY, colorShip, colorThruster, role){
+  return {
+    id: role === "hunter" ? "ship1" : "ship2",
+    role, // hunter: prefers saucers | sweeper: prefers big asteroids
+    pos: new Vec(baseX, baseY),
+    vel: new Vec(0,0),
+    angle: -Math.PI/2,
+    lastShot: 0,
+    score: 0,
+    invUntil: 0,
+    colorShip,
+    colorThruster
+  };
+}
+
+const Ship1 = makeShip(W*0.40, H*0.65, CONFIG.colors.ship1, CONFIG.colors.thruster1, "hunter");
+const Ship2 = makeShip(W*0.60, H*0.65, CONFIG.colors.ship2, CONFIG.colors.thruster2, "sweeper");
+
+/* Effects per ship */
+const effects = {
+  ship1: { slowUntil: 0, tripleUntil: 0, trailUntil: 0 },
+  ship2: { slowUntil: 0, tripleUntil: 0, trailUntil: 0 }
+};
+
+function currentTimeScale(){
+  return (now() < effects.ship1.slowUntil || now() < effects.ship2.slowUntil) ? 0.6 : 1.0;
+}
+
+/* ---------- World helpers ---------- */
+function wrap(p){
+  if (p.x < -32) p.x = W+32; else if (p.x > W+32) p.x = -32;
+  if (p.y < -32) p.y = H+32; else if (p.y > H+32) p.y = -32;
+}
+function spawnAsteroid(size=3, x=rand(0,W), y=rand(0,H), speedScale=1){
+  const radius = size===3 ? rand(36,54) : size===2 ? rand(24,36) : rand(14,24);
+  const sides = randi(7, 11);
+  const pts = [];
+  for(let i=0;i<sides;i++){
+    const a = (i/sides)*TAU + rand(-0.12, 0.12);
+    const r = radius * rand(0.75, 1.25);
+    pts.push({x: Math.cos(a)*r, y: Math.sin(a)*r});
+  }
+  const dir = rand(0, TAU);
+  asteroids.push({
+    pos: new Vec(x, y),
+    vel: Vec.fromAngle(dir, CONFIG.speeds.asteroidBaseSpeed*rand(0.6,1.2)*speedScale),
+    rot: rand(-0.02, 0.02),
+    angle: rand(0, TAU),
+    pts,
+    size,
+    radius
+  });
+}
+function spawnSaucer(){
+  const edge = Math.random() < 0.5 ? 'horizontal' : 'vertical';
+  const x = edge==='vertical' ? (Math.random()<0.5 ? -20 : W+20) : rand(0,W);
+  const y = edge==='horizontal' ? (Math.random()<0.5 ? -20 : H+20) : rand(0,H);
+  const target = new Vec(rand(0,W), rand(0,H));
+  const v = target.copy().sub(new Vec(x,y)).norm().scale(CONFIG.speeds.saucerSpeed);
+  saucers.push({ pos:new Vec(x,y), vel:v, angle:0, lastShot:0, wobble:rand(0,TAU) });
+}
+function weightedPick(list){
+  const total = list.reduce((a,b)=>a+b.weight,0);
+  let r = Math.random() * total;
+  for (const item of list){ r -= item.weight; if (r <= 0) return item; }
+  return list[list.length-1];
+}
+const POWER_TYPES = [
+  { type:"score",  weight:4, durationMs:0 },
+  { type:"slowmo", weight:3, durationMs:2500 },
+  { type:"triple", weight:3, durationMs:3000 },
+  { type:"trail",  weight:2, durationMs:3000 },
+  { type:"nova",   weight:1, radius:120 }
+];
+function spawnPowerup(){
+  const typ = weightedPick(POWER_TYPES);
+  const sides = randi(3, 8);
+  const isStar = Math.random() < 0.18;
+  const innerScale = rand(0.45, 0.65);
+  powerups.push({
+    type: typ.type,
+    pos: new Vec(rand(0,W), rand(0,H)),
+    vel: Vec.fromAngle(rand(0,TAU), rand(0.2, 0.6)),
+    angle: rand(0, TAU),
+    radius: 12,
+    sides,
+    star: isStar,
+    innerScale,
+    durationMs: typ.durationMs || 0,
+    novaRadius: typ.radius || 0
+  });
+}
+
+function shoot(owner, fromPos, angle, speed, color, life=CONFIG.limits.bulletLifeMs, kind="ship"){
+  const v = Vec.fromAngle(angle, speed).add(owner.vel.copy().scale(0.2));
+  bullets.push({
+    pos: new Vec(fromPos.x, fromPos.y),
+    vel: v,
+    angle,
+    born: now(),
+    life,
+    color,
+    kind,     // "ship" or "saucer"
+    owner: owner.id // "ship1" | "ship2" | undefined
+  });
+}
+
+function explode(pos, color){
+  const count = CONFIG.limits.particlesPerExplode;
+  for (let i=0; i<count; i++){
+    particles.push({
+      pos: new Vec(pos.x, pos.y),
+      vel: Vec.fromAngle(rand(0,TAU), rand(1.0, 4.0)),
+      life: rand(450, 1200),
+      born: now(),
+      color,
+    });
+  }
+  if (particles.length > CONFIG.limits.maxParticles){
+    particles.splice(0, particles.length - CONFIG.limits.maxParticles);
+  }
+}
+
+function novaAt(pos, radius, scorer){
+  for (let j=asteroids.length-1; j>=0; j--){
+    const a = asteroids[j];
+    const dx = a.pos.x - pos.x, dy = a.pos.y - pos.y;
+    if (dx*dx + dy*dy <= radius*radius){
+      scorer.score += (a.size===3? 50 : a.size===2 ? 75 : 100);
+      explode(a.pos, COLORS.asteroid);
+      if (a.size > 1){
+        for(let s=0; s<CONFIG.spawn.asteroidSmallSplit; s++){
+          spawnAsteroid(a.size-1, a.pos.x, a.pos.y, 1.3);
+        }
+      }
+      asteroids.splice(j,1);
+    }
+  }
+}
+
+/* ---------- AI Helpers ---------- */
+function interceptAngle(shooterPos, shooterVel, targetPos, targetVel, bulletSpeed){
+  const rx = targetPos.x - shooterPos.x;
+  const ry = targetPos.y - shooterPos.y;
+  const vx = targetVel.x;
+  const vy = targetVel.y;
+
+  const a = vx*vx + vy*vy - bulletSpeed*bulletSpeed;
+  const b = 2*(rx*vx + ry*vy);
+  const c = rx*rx + ry*ry;
+
+  let t = 0;
+  if (Math.abs(a) < 1e-6) { if (Math.abs(b) > 1e-6) t = Math.max(0, -c/b); }
+  else {
+    const disc = b*b - 4*a*c;
+    if (disc >= 0) {
+      const sqrt = Math.sqrt(disc);
+      const t1 = (-b - sqrt) / (2*a);
+      const t2 = (-b + sqrt) / (2*a);
+      t = Math.min(t1, t2); if (t < 0) t = Math.max(t1, t2); if (t < 0) t = 0;
+    }
+  }
+  return Math.atan2(ry + vy*t, rx + vx*t);
+}
+
+function hazardAlongAngle(ship, angle){
+  let score = 0;
+  const dir = Vec.fromAngle(angle, 1);
+
+  function accum(entityPos, radius, weight){
+    const rel = entityPos.copy().sub(ship.pos);
+    const forward = rel.x*dir.x + rel.y*dir.y;
+    if (forward <= 0) return;
+    const perp = Math.abs(rel.x*dir.y - rel.y*dir.x);
+    const withinRange = forward < CONFIG.ai.lookaheadPx;
+    const clearance = perp - radius;
+    if (withinRange && clearance < (CONFIG.shipRules.radius + 18)) {
+      score += (CONFIG.ai.lookaheadPx - forward) * weight;
+    }
+  }
+
+  for (const a of asteroids) accum(a.pos, a.radius, 1.0 + (a.size-1)*0.6);
+  for (const s of saucers) accum(s.pos, 14, 1.2);
+  for (const b of bullets){
+    if (b.kind === "saucer") accum(b.pos, 3, CONFIG.ai.bulletHazardWeight);
+  }
+  // avoid the other ship (soft)
+  const other = ship.id === "ship1" ? Ship2 : Ship1;
+  accum(other.pos, CONFIG.shipRules.radius+6, 1.0);
+  return score;
+}
+
+function findBestHeading(ship, desiredAngle){
+  let bestAngle = desiredAngle;
+  let bestScore = Infinity;
+  const samples = CONFIG.ai.samples;
+  for (let i=0; i<samples; i++){
+    const t = (i/(samples-1)) - 0.5;
+    const ang = desiredAngle + t * (Math.PI * 0.7);
+    const targetCost = Math.abs(((ang - desiredAngle + Math.PI) % TAU) - Math.PI) * CONFIG.ai.targetBias;
+    const hazardCost = hazardAlongAngle(ship, ang) * CONFIG.ai.hazardWeight;
+    const cost = targetCost + hazardCost;
+    if (cost < bestScore){ bestScore = cost; bestAngle = ang; }
+  }
+  return bestAngle;
+}
+
+function pickTargetSmart(ship){
+  let best = null, bestScore = Infinity;
+  function scoreEntity(entity, type, extraBias=1.0){
+    const dx = entity.pos.x - ship.pos.x;
+    const dy = entity.pos.y - ship.pos.y;
+    const d = Math.hypot(dx, dy);
+
+    let typeBias = 1.0;
+    if (ship.role === "hunter"){
+      if (type === 'saucer') typeBias = 0.65; // prefers saucers
+      if (type === 'asteroid') typeBias = 1.0;
+      if (type === 'power') typeBias = 1.1;
+    } else { // sweeper
+      if (type === 'asteroid') typeBias = 0.9; // prefers rocks
+      if (type === 'saucer') typeBias = 1.0;
+      if (type === 'power') typeBias = 1.1;
+    }
+    return d * typeBias * extraBias;
+  }
+
+  for (const s of saucers){
+    const sc = scoreEntity(s, 'saucer');
+    if (sc < bestScore){ bestScore = sc; best = {entity:s, type:'saucer'}; }
+  }
+  for (const a of asteroids){
+    const sizeBias = ship.role === "sweeper" ? (1.0 - (a.size-1)*0.12) : 1.0;
+    const sc = scoreEntity(a, 'asteroid', sizeBias);
+    if (sc < bestScore){ bestScore = sc; best = {entity:a, type:'asteroid'}; }
+  }
+  for (const p of powerups){
+    const angTo = Math.atan2(p.pos.y - ship.pos.y, p.pos.x - ship.pos.x);
+    const pathHazard = hazardAlongAngle(ship, angTo);
+    if (pathHazard < 1.0) {
+      const sc = scoreEntity(p, 'power');
+      if (sc < bestScore){ bestScore = sc; best = {entity:p, type:'power'}; }
+    }
+  }
+  return best;
+}
+
+function steerAndShoot(ship, eff){
+  const tgt = pickTargetSmart(ship);
+
+  // desired: predictive lead
+  let desiredAngle = ship.angle + rand(-0.02, 0.02);
+  if (tgt){
+    const tp = tgt.entity.pos;
+    const tv = tgt.entity.vel || new Vec(0,0);
+    desiredAngle = CONFIG.ai.fireLead
+      ? interceptAngle(ship.pos, ship.vel, tp, tv, CONFIG.speeds.bulletSpeed)
+      : Math.atan2(tp.y - ship.pos.y, tp.x - ship.pos.x);
+  }
+
+  // formation: keep ships from colliding
+  const other = ship.id === "ship1" ? Ship2 : Ship1;
+  const dx = other.pos.x - ship.pos.x, dy = other.pos.y - ship.pos.y;
+  const d2 = dx*dx + dy*dy;
+  if (d2 < CONFIG.coop.formationMinDist*CONFIG.coop.formationMinDist){
+    const away = Math.atan2(-dy, -dx);
+    const daAway = ((away - ship.angle + Math.PI) % TAU) - Math.PI;
+    ship.angle += clamp(daAway, -CONFIG.coop.formationStrength*CONFIG.shipRules.avoidanceStrength,
+                                 CONFIG.coop.formationStrength*CONFIG.shipRules.avoidanceStrength);
+  }
+
+  // choose safe heading near desired
+  const steerAngle = findBestHeading(ship, desiredAngle);
+
+  // turn towards chosen heading
+  const da = ((steerAngle - ship.angle + Math.PI) % TAU) - Math.PI;
+  ship.angle += clamp(da, -CONFIG.speeds.shipTurn, CONFIG.speeds.shipTurn);
+
+  // thrust: more if speed low or hazard low
+  const hazard = hazardAlongAngle(ship, ship.angle);
+  const speed = ship.vel.len();
+  const shouldThrust = (hazard < 1.0) || (speed < CONFIG.speeds.shipMaxSpeed * 0.75);
+  if (shouldThrust && Math.random() < 0.75){
+    ship.vel.add(Vec.fromAngle(ship.angle, CONFIG.speeds.shipThrust));
+  }
+  ship.vel.scale(0.992);
+  if (speed > CONFIG.speeds.shipMaxSpeed){
+    ship.vel.scale(CONFIG.speeds.shipMaxSpeed / speed);
+  }
+
+  // fire when aligned
+  if (tgt && now() - ship.lastShot > CONFIG.limits.bulletRateMs){
+    const angTo = Math.atan2(tgt.entity.pos.y - ship.pos.y, tgt.entity.pos.x - ship.pos.x);
+    const delta = Math.abs(((angTo - ship.angle + Math.PI) % TAU) - Math.PI);
+    if (delta < CONFIG.ai.fireAngleTolerance) {
+      ship.lastShot = now();
+      if (now() < eff.tripleUntil){
+        const spread = 0.12;
+        shoot(ship, ship.pos, ship.angle, CONFIG.speeds.bulletSpeed, COLORS.bullet, CONFIG.limits.bulletLifeMs, "ship");
+        shoot(ship, ship.pos, ship.angle - spread, CONFIG.speeds.bulletSpeed, COLORS.bullet, CONFIG.limits.bulletLifeMs*0.9, "ship");
+        shoot(ship, ship.pos, ship.angle + spread, CONFIG.speeds.bulletSpeed, COLORS.bullet, CONFIG.limits.bulletLifeMs*0.9, "ship");
+      } else {
+        shoot(ship, ship.pos, ship.angle, CONFIG.speeds.bulletSpeed, COLORS.bullet, CONFIG.limits.bulletLifeMs, "ship");
+      }
+    }
+  }
+}
+
+/* ---------- Collision helpers ---------- */
+function hitCircle(a, b, ar, br){
+  const dx = a.x - b.x, dy = a.y - b.y;
+  const r = ar + br;
+  return (dx*dx + dy*dy) <= r*r;
+}
+function killShip(ship){
+  explode(ship.pos, ship.id==="ship1" ? COLORS.ship1 : COLORS.ship2);
+  ship.score = Math.max(0, ship.score - CONFIG.shipRules.scorePenalty);
+  ship.pos = ship.id==="ship1" ? new Vec(W*0.40, H*0.65) : new Vec(W*0.60, H*0.65);
+  ship.vel = new Vec(0,0);
+  ship.angle = -Math.PI/2;
+  ship.invUntil = now() + CONFIG.shipRules.invulnerableMs;
+}
+
+/* ---------- Drawing ---------- */
+function setGlow(color, big=false, alpha=CONFIG.glow.alpha){
+  if (!CONFIG.glow.enabled){
+    ctx.globalAlpha = 1;
+    ctx.shadowBlur = 0;
+    ctx.shadowColor = "transparent";
+    ctx.globalCompositeOperation = "source-over";
+    ctx.strokeStyle = color; ctx.fillStyle = color;
+    return;
+  }
+  ctx.globalAlpha = alpha;
+  ctx.shadowBlur = big ? CONFIG.glow.bigBlur : CONFIG.glow.blur;
+  ctx.shadowColor = color;
+  ctx.globalCompositeOperation = CONFIG.glow.composite;
+  ctx.strokeStyle = color; ctx.fillStyle = color;
+}
+function drawStars(t){
+  ctx.save();
+  setGlow("#0a0f1a", false, 0.5);
+  for (const s of stars){
+    const tw = 0.5 + 0.5*Math.sin(t*0.002 + s.phase) * s.tw;
+    ctx.beginPath(); ctx.arc(s.x, s.y, s.r*tw, 0, TAU);
+    ctx.fillStyle = s.useB ? COLORS.starsB : COLORS.starsA;
+    ctx.fill();
+  }
+  ctx.restore();
+}
+function drawShip(ship){
+  ctx.save();
+  ctx.translate(ship.pos.x, ship.pos.y);
+  ctx.rotate(ship.angle);
+  const invulnActive = now() < ship.invUntil;
+  const blinkOn = !invulnActive || Math.floor(now()/120)%2===0;
+  if (blinkOn){
+    setGlow(ship.id==="ship1" ? COLORS.ship1 : COLORS.ship2, true, 1.15);
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(18, 0); ctx.lineTo(-12, -10); ctx.lineTo(-12, 10); ctx.closePath(); ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(10, 0); ctx.lineTo(-6, 0); ctx.moveTo(-8, -6); ctx.lineTo(-8, 6); ctx.stroke();
+    if (Math.random() < 0.7){
+      setGlow(ship.id==="ship1" ? COLORS.thruster1 : COLORS.thruster2, true, 1.1);
+      ctx.beginPath(); ctx.moveTo(-12, 0); ctx.lineTo(-20-rand(0,6), 0); ctx.stroke();
+    }
+  }
+  ctx.restore();
+
+  const eff = ship.id==="ship1" ? effects.ship1 : effects.ship2;
+  if (now() < eff.trailUntil && Math.random() < 0.8){
+    particles.push({
+      pos: new Vec(ship.pos.x, ship.pos.y),
+      vel: Vec.fromAngle(rand(0,TAU), rand(0.2, 0.8)),
+      life: rand(300, 700),
+      born: now(),
+      color: ship.id==="ship1" ? COLORS.ship1 : COLORS.ship2
+    });
+  }
+}
+function drawAsteroid(a){
+  ctx.save(); ctx.translate(a.pos.x, a.pos.y); ctx.rotate(a.angle);
+  setGlow(COLORS.asteroid, true, 1.1);
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  for(let i=0;i<a.pts.length;i++){
+    const p = a.pts[i];
+    if (i===0) ctx.moveTo(p.x, p.y); else ctx.lineTo(p.x, p.y);
+  }
+  ctx.closePath(); ctx.stroke();
+  for(let i=0;i<3;i++){
+    const p1 = a.pts[randi(0,a.pts.length-1)];
+    const p2 = a.pts[randi(0,a.pts.length-1)];
+    ctx.beginPath(); ctx.moveTo(p1.x, p1.y); ctx.lineTo(p2.x, p2.y); ctx.stroke();
+  }
+  ctx.restore();
+}
+function drawSaucer(s){
+  ctx.save(); ctx.translate(s.pos.x, s.pos.y);
+  setGlow(COLORS.saucer, true, 1.1);
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.ellipse(0, 0, 18, 9, 0, 0, TAU); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(-12, 4); ctx.lineTo(12, 4); ctx.moveTo(-8, 0); ctx.lineTo(8, 0); ctx.stroke();
+  const wob = Math.sin(s.wobble)*3;
+  ctx.beginPath(); ctx.moveTo(0, -6); ctx.lineTo(0, -12-wob); ctx.stroke();
+  ctx.restore();
+}
+function drawBullet(b){
+  ctx.save(); ctx.translate(b.pos.x, b.pos.y);
+  setGlow(b.color, false, 1.0);
+  ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(-5,0); ctx.lineTo(5,0); ctx.stroke();
+  ctx.restore();
+}
+function drawParticle(p){
+  ctx.save(); setGlow(p.color, false, 0.8);
+  ctx.globalAlpha *= clamp((p.life - (now()-p.born))/p.life, 0, 1);
+  ctx.beginPath(); ctx.arc(p.pos.x, p.pos.y, 1.5, 0, TAU); ctx.fill();
+  ctx.restore();
+}
+function polygonPath(ctx, sides, radius){
+  ctx.beginPath();
+  for (let i=0;i<sides;i++){
+    const a = (i/sides)*TAU;
+    const x = Math.cos(a)*radius, y = Math.sin(a)*radius;
+    if (i===0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.closePath();
+}
+function starPath(ctx, sides, outerR, innerR){
+  ctx.beginPath();
+  const points = sides * 2;
+  for (let i=0;i<points;i++){
+    const a = (i/points)*TAU;
+    const r = (i%2===0) ? outerR : innerR;
+    const x = Math.cos(a)*r, y = Math.sin(a)*r;
+    if (i===0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.closePath();
+}
+function drawPowerup(p){
+  ctx.save(); ctx.translate(p.pos.x, p.pos.y); ctx.rotate(p.angle);
+  setGlow(COLORS.powerup, true, 1.1);
+  ctx.lineWidth = 2;
+  if (p.star) starPath(ctx, p.sides, p.radius, p.radius*p.innerScale);
+  else polygonPath(ctx, p.sides, p.radius);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(-p.radius*0.6, 0); ctx.lineTo(p.radius*0.6, 0);
+  ctx.moveTo(0, -p.radius*0.6); ctx.lineTo(0, p.radius*0.6);
+  ctx.stroke();
+  ctx.restore();
+}
+
+/* ---------- HUD ---------- */
+function drawHUD(){
+  ctx.save();
+  const m = CONFIG.hud.margin;
+  ctx.font = `${CONFIG.hud.fontPx}px ${CONFIG.hud.fontFamily}`;
+  ctx.textBaseline = "top";
+  ctx.lineWidth = 3;
+  ctx.globalCompositeOperation = "lighter";
+
+  // Left: Ship1 score (color-match Ship1)
+  setGlow(COLORS.ship1, true, 1.0);
+  ctx.shadowBlur = CONFIG.glow.bigBlur * CONFIG.hud.hudGlowFactor;
+  const s1 = String(Ship1.score).padStart(8, '0');
+  ctx.strokeText(`SCORE-1 ${s1}`, m, m);
+  ctx.fillStyle = COLORS.hudPrimary;
+  ctx.fillText(`SCORE-1 ${s1}`, m, m);
+
+  // Right: Ship2 score (color-match Ship2)
+  setGlow(COLORS.ship2, true, 1.0);
+  ctx.shadowBlur = CONFIG.glow.bigBlur * CONFIG.hud.hudGlowFactor;
+  const s2 = String(Ship2.score).padStart(8, '0');
+  const s2w = ctx.measureText(`SCORE-2 ${s2}`).width;
+  ctx.strokeText(`SCORE-2 ${s2}`, W - m - s2w, m);
+  ctx.fillStyle = COLORS.hudPrimary;
+  ctx.fillText(`SCORE-2 ${s2}`, W - m - s2w, m);
+
+  // Center: Date/time
+  setGlow(COLORS.hudGlow, true, 1.0);
+  ctx.shadowBlur = CONFIG.glow.bigBlur * CONFIG.hud.hudGlowFactor;
+  const dtOpts = { hour12: !CONFIG.hud.time24h, year:'numeric', month:'short', day:'2-digit', hour:'2-digit', minute:'2-digit', second:'2-digit' };
+  const dtStr = new Date().toLocaleString(undefined, dtOpts).toUpperCase();
+  const wdt = ctx.measureText(dtStr).width;
+  ctx.strokeText(dtStr, (W - wdt)/2, m);
+  ctx.fillStyle = COLORS.hudPrimary;
+  ctx.fillText(dtStr, (W - wdt)/2, m);
+
+  ctx.restore();
+}
+
+/* ---------- Update ---------- */
+function update(dt, tMs){
+  const ts = currentTimeScale();
+
+  // AI + physics for both ships
+  steerAndShoot(Ship1, effects.ship1);
+  steerAndShoot(Ship2, effects.ship2);
+  Ship1.pos.add(Ship1.vel.copy().scale(ts));
+  Ship2.pos.add(Ship2.vel.copy().scale(ts));
+  wrap(Ship1.pos); wrap(Ship2.pos);
+
+  // Asteroids
+  for(const a of asteroids){
+    a.pos.add(a.vel.copy().scale(ts));
+    a.angle += a.rot * ts;
+    wrap(a.pos);
+  }
+
+  // Saucers
+  for(const s of saucers){
+    s.pos.add(s.vel.copy().scale(ts));
+    s.wobble += 0.08 * ts;
+    wrap(s.pos);
+    if (now() - s.lastShot > 1200 && Math.random()<0.6){
+      s.lastShot = now();
+      const target = Math.random()<0.5 ? Ship1 : Ship2;
+      const dx = target.pos.x - s.pos.x, dy = target.pos.y - s.pos.y;
+      const ang = Math.atan2(dy, dx) + rand(-0.2,0.2);
+      bullets.push({
+        pos: new Vec(s.pos.x, s.pos.y),
+        vel: Vec.fromAngle(ang, CONFIG.speeds.saucerBulletSpeed),
+        angle: ang, born: now(), life: 1800,
+        color: COLORS.saucer, kind: "saucer"
+      });
+    }
+  }
+
+  // Powerups drift
+  for(const p of powerups){
+    p.pos.add(p.vel.copy().scale(ts));
+    p.angle += 0.03 * ts;
+    wrap(p.pos);
+  }
+
+  // Bullets
+  for (let i=bullets.length-1;i>=0;i--){
+    const b = bullets[i];
+    b.pos.add(b.vel.copy().scale(ts));
+    wrap(b.pos);
+    if (now() - b.born > b.life) bullets.splice(i,1);
+  }
+
+  // Particles
+  for (let i=particles.length-1; i>=0; i--){
+    const p = particles[i];
+    p.pos.add(p.vel.copy().scale(ts));
+    if (now() - p.born > p.life) particles.splice(i,1);
+  }
+
+  // Bullets vs asteroids/saucers
+  for (let i=bullets.length-1; i>=0; i--){
+    const b = bullets[i];
+    if (b.kind === "ship"){
+      // hit asteroids
+      let hit = false;
+      for (let j=asteroids.length-1; j>=0; j--){
+        const a = asteroids[j];
+        if (hitCircle(b.pos, a.pos, 3, a.radius)){
+          bullets.splice(i,1); hit=true;
+          const shooter = b.owner==="ship1" ? Ship1 : Ship2;
+          shooter.score += (a.size===3? 50 : a.size===2 ? 75 : 100);
+          explode(a.pos, COLORS.asteroid);
+          if (a.size > 1){
+            for(let s=0; s<CONFIG.spawn.asteroidSmallSplit; s++){
+              spawnAsteroid(a.size-1, a.pos.x, a.pos.y, 1.3);
+            }
+          }
+          asteroids.splice(j,1);
+          break;
+        }
+      }
+      if (hit) continue;
+
+      // hit saucers
+      for (let j=saucers.length-1; j>=0; j--){
+        const s = saucers[j];
+        if (hitCircle(b.pos, s.pos, 3, 14)){
+          bullets.splice(i,1);
+          const shooter = b.owner==="ship1" ? Ship1 : Ship2;
+          shooter.score += 150;
+          explode(s.pos, COLORS.saucer);
+          saucers.splice(j,1);
+          break;
+        }
+      }
+    } else {
+      // saucer bullets do nothing to asteroids; they only hurt ships
+    }
+  }
+
+  // Ship collisions (if not invulnerable)
+  function checkShipCollisions(ship){
+    if (now() < ship.invUntil) return;
+    for (const a of asteroids){
+      if (hitCircle(ship.pos, a.pos, CONFIG.shipRules.radius, a.radius)){ killShip(ship); return; }
+    }
+    for (const s of saucers){
+      if (hitCircle(ship.pos, s.pos, CONFIG.shipRules.radius, 14)){ killShip(ship); return; }
+    }
+    for (let i=bullets.length-1; i>=0; i--){
+      const b = bullets[i];
+      // friendly fire disabled: ignore ship bullets
+      if (b.kind === "saucer" && hitCircle(ship.pos, b.pos, CONFIG.shipRules.radius, 3)){
+        bullets.splice(i,1);
+        killShip(ship); return;
+      }
+    }
+  }
+  checkShipCollisions(Ship1);
+  checkShipCollisions(Ship2);
+
+  // Collect powerups
+  function collectFor(ship, eff){
+    for (let i=powerups.length-1; i>=0; i--){
+      const p = powerups[i];
+      if (hitCircle(ship.pos, p.pos, CONFIG.shipRules.radius+2, p.radius)){
+        powerups.splice(i,1);
+        switch(p.type){
+          case "score":  ship.score += 300; explode(p.pos, COLORS.powerup); break;
+          case "slowmo": eff.slowUntil = now() + p.durationMs; explode(p.pos, COLORS.powerup); break;
+          case "triple": eff.tripleUntil = now() + p.durationMs; explode(p.pos, COLORS.powerup); break;
+          case "trail":  eff.trailUntil  = now() + p.durationMs; explode(p.pos, COLORS.powerup); break;
+          case "nova":   novaAt(p.pos, p.novaRadius, ship); explode(p.pos, COLORS.powerup); break;
+        }
+      }
+    }
+  }
+  collectFor(Ship1, effects.ship1);
+  collectFor(Ship2, effects.ship2);
+
+  // Spawns
+  if (now() - lastSaucerAt > CONFIG.spawn.saucerEveryMs && saucers.length < 2){
+    spawnSaucer(); lastSaucerAt = now();
+  }
+  if (now() - lastPowerupAt > CONFIG.spawn.powerupEveryMs && powerups.length < CONFIG.spawn.powerupMax){
+    spawnPowerup(); lastPowerupAt = now();
+  }
+
+  // Maintain asteroid population
+  if (asteroids.length < CONFIG.spawn.asteroidMax && Math.random()<0.02){
+    const edge = Math.random() < 0.5 ? 'horizontal' : 'vertical';
+    const x = edge==='vertical' ? (Math.random()<0.5 ? -32 : W+32) : rand(0,W);
+    const y = edge==='horizontal' ? (Math.random()<0.5 ? -32 : H+32) : rand(0,H);
+    spawnAsteroid(randi(2,3), x, y);
+  }
+}
+
+/* ---------- Render ---------- */
+function render(tMs){
+  updatePalette(tMs);
+
+  ctx.save(); ctx.setTransform(DPR,0,0,DPR,0,0); ctx.clearRect(0,0,W,H); ctx.restore();
+  drawStars(tMs);
+
+  for (const a of asteroids) drawAsteroid(a);
+  for (const s of saucers)  drawSaucer(s);
+  for (const p of powerups) drawPowerup(p);
+  for (const b of bullets)  drawBullet(b);
+  drawShip(Ship1); drawShip(Ship2);
+
+  drawHUD();
+}
+
+/* ---------- Main loop ---------- */
+let lastTime = performance.now();
+let acc = 0;
+const frame = () => {
+  const t = performance.now();
+  const dt = t - lastTime;
+  lastTime = t;
+
+  if (CONFIG.perf.reduceWhenHidden && document.hidden) {
+    requestAnimationFrame(frame);
+    return;
+  }
+
+  const minFrame = 1000/CONFIG.perf.targetFPS;
+  acc += dt;
+  if (acc >= minFrame) {
+    update(acc, t);
+    render(t);
+    acc = 0;
+  }
+  requestAnimationFrame(frame);
+};
+
+/* ---------- Boot ---------- */
+function init(){
+  resize(); initStars();
+  for(let i=0;i<CONFIG.spawn.asteroidInitial;i++){
+    spawnAsteroid(randi(2,3), rand(0,W), rand(0,H), 1);
+  }
+  Ship1.pos = new Vec(W*0.40, H*0.65);
+  Ship2.pos = new Vec(W*0.60, H*0.65);
+  Ship1.invUntil = now() + CONFIG.shipRules.invulnerableMs;
+  Ship2.invUntil = now() + CONFIG.shipRules.invulnerableMs;
+  lastSaucerAt = now(); lastPowerupAt = now();
+  requestAnimationFrame(frame);
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden){ lastTime = performance.now(); }});
+init();
+
+/* ---------- Lively Configure integration ---------- */
+function livelyPropertyListener(name, val) {
+  switch (name) {
+    case "colorCycleEnabled": CONFIG.colorCycle.enabled = !!val; break;
+    case "colorCycleSpeed":   CONFIG.colorCycle.degPerSec = Number(val) || 0; break;
+    case "powerupRateMs":     CONFIG.spawn.powerupEveryMs = Number(val) || CONFIG.spawn.powerupEveryMs; lastPowerupAt = now(); break;
+    case "powerupMax":        CONFIG.spawn.powerupMax = Math.max(0, Number(val) || CONFIG.spawn.powerupMax); break;
+    case "targetFps":         CONFIG.perf.targetFPS = Math.max(15, Number(val) || CONFIG.perf.targetFPS); break;
+    case "hud24h":            CONFIG.hud.time24h = !!val; break;
+    case "coopFormation":     CONFIG.coop.formationStrength = clamp(Number(val)||CONFIG.coop.formationStrength, 0, 1); break;
+    case "difficulty": {
+      const d = String(val||"Normal");
+      CONFIG.difficulty = d;
+      // simple difficulty scaling
+      if (d === "Easy"){
+        CONFIG.ai.hazardWeight = 1.2;
+        CONFIG.spawn.asteroidMax = 20;
+        CONFIG.speeds.saucerSpeed = 2.0;
+      } else if (d === "Hard"){
+        CONFIG.ai.hazardWeight = 2.2;
+        CONFIG.spawn.asteroidMax = 26;
+        CONFIG.speeds.saucerSpeed = 2.5;
+      } else {
+        CONFIG.ai.hazardWeight = 1.6;
+        CONFIG.spawn.asteroidMax = 24;
+        CONFIG.speeds.saucerSpeed = 2.2;
+      }
+      break;
+    }
+  }
+}
+</script>
+</body>
+</html>

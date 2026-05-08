@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>ASCII Roguelike: Tactical Terminal</title>
+    <style>
+        body, html { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background-color: #000; }
+        canvas { 
+            display: block; 
+            image-rendering: pixelated; 
+            filter: contrast(1.2) brightness(1.1) sepia(0.2); /* Vintage Monitor Feel */
+        }
+        /* Scanline Overlay */
+        body::after {
+            content: " ";
+            position: absolute; top: 0; left: 0; bottom: 0; right: 0;
+            background: linear-gradient(rgba(18, 16, 16, 0) 50%, rgba(0, 0, 0, 0.25) 50%), 
+                        linear-gradient(90deg, rgba(255, 0, 0, 0.06), rgba(0, 255, 0, 0.02), rgba(0, 0, 255, 0.06));
+            background-size: 100% 2px, 3px 100%;
+            pointer-events: none;
+        }
+    </style>
+</head>
+<body>
+<canvas id="dungeonCanvas"></canvas>
+
+<script>
+const TILE_SIZE = 22;
+const canvas = document.getElementById('dungeonCanvas');
+const ctx = canvas.getContext('2d');
+
+let width, height, rows, cols, dungeon, entities, log = [];
+let depth = 1;
+let gameOverTicks = 0;
+
+/** PLAYER OBJECT WITH GEAR **/
+const player = { 
+    x: 0, y: 0, char: '@', 
+    hp: 100, maxHp: 100, 
+    baseStr: 10, weaponBonus: 0, 
+    baseAc: 10, armorBonus: 0,
+    gold: 0, color: "#55ff55",
+    weaponName: "Fists", armorName: "Rags",
+    state: "EXPLORING" // EXPLORING, FIGHTING, FLEEING
+};
+
+function init() {
+    width = window.innerWidth; height = window.innerHeight;
+    canvas.width = width; canvas.height = height;
+    cols = Math.floor(width / TILE_SIZE); rows = Math.floor(height / TILE_SIZE);
+    generateLevel();
+}
+
+function generateLevel() {
+    dungeon = Array.from({ length: rows }, () => Array.from({ length: cols }, () => ({ type: 'wall', char: '#' })));
+    entities = [];
+    let rooms = [];
+
+    // Room Generation (Same tunneling logic, slightly more rooms)
+    for (let i = 0; i < 18; i++) {
+        let w = Math.floor(Math.random() * 8) + 4, h = Math.floor(Math.random() * 5) + 4;
+        let x = Math.floor(Math.random() * (cols - w - 2)) + 1, y = Math.floor(Math.random() * (rows - h - 10)) + 6;
+        let newRoom = { x1: x, y1: y, x2: x + w, y2: y + h, cx: Math.floor(x + w/2), cy: Math.floor(y + h/2) };
+        if (!rooms.some(r => !(newRoom.x2 < r.x1 || newRoom.x1 > r.x2 || newRoom.y2 < r.y1 || newRoom.y1 > r.y2))) {
+            for (let ry = y; ry < y + h; ry++) for (let rx = x; rx < x + w; rx++) dungeon[ry][rx] = { type: 'floor', char: '.' };
+            if (rooms.length > 0) carveCorridor(rooms[rooms.length - 1], newRoom);
+            rooms.push(newRoom);
+        }
+    }
+
+    rooms.forEach((r, i) => {
+        if (i === 0) { player.x = r.cx; player.y = r.cy; }
+        else if (i === rooms.length - 1) dungeon[r.cy][r.cx] = { type: 'stairs', char: '>', color: '#fff' };
+        else {
+            // Monsters scale with depth
+            if (Math.random() < 0.35) spawnMonster(r.cx, r.cy);
+            // Items: Weapons, Armor, or Potions
+            if (Math.random() < 0.25) spawnItem(r.x1+1, r.y1+1);
+        }
+    });
+}
+
+function spawnMonster(x, y) {
+    const types = [
+        { char: 'k', name: 'Kobold', hp: 15, ac: 11, str: 4, color: "#aaff55" },
+        { char: 'O', name: 'Ogre', hp: 40, ac: 13, str: 10, color: "#55aa00" },
+        { char: 's', name: 'Spider', hp: 12, ac: 15, str: 6, color: "#ff55ff" }
+    ];
+    let m = types[Math.floor(Math.random() * types.length)];
+    entities.push({ ...m, x, y, type: 'monster', hp: m.hp + (depth*2) });
+}
+
+function spawnItem(x, y) {
+    const items = [
+        { char: '|', type: 'weapon', name: 'Iron Sword', bonus: 5, color: "#aaaaff" },
+        { char: ']', type: 'armor', name: 'Chain Mail', bonus: 4, color: "#aaaaff" },
+        { char: '!', type: 'potion', name: 'Healing Potion', color: "#ff5555" }
+    ];
+    let itm = items[Math.floor(Math.random() * items.length)];
+    entities.push({ ...itm, x, y });
+}
+
+function carveCorridor(prev, curr) {
+    let x = prev.cx, y = prev.cy;
+    while (x !== curr.cx) { dungeon[y][x] = { type: 'floor', char: '.' }; x += (curr.cx > x ? 1 : -1); }
+    while (y !== curr.cy) { dungeon[y][x] = { type: 'floor', char: '.' }; y += (curr.cy > y ? 1 : -1); }
+}
+
+function getPath(startX, startY, targetX, targetY) {
+    let queue = [[startX, startY]], visited = new Set([`${startX},${startY}`]), parent = {};
+    while (queue.length > 0) {
+        let [x, y] = queue.shift();
+        if (x === targetX && y === targetY) {
+            let path = [];
+            while (parent[`${x},${y}`]) { path.push([x, y]); [x, y] = parent[`${x},${y}`]; }
+            return path.reverse()[0];
+        }
+        [[0,1],[0,-1],[1,0],[-1,0]].forEach(([dx, dy]) => {
+            let nx = x + dx, ny = y + dy;
+            if (dungeon[ny] && dungeon[ny][nx] && dungeon[ny][nx].type !== 'wall' && !visited.has(`${nx},${ny}`)) {
+                visited.add(`${nx},${ny}`); parent[`${nx},${ny}`] = [x, y]; queue.push([nx, ny]);
+            }
+        });
+    }
+    return null;
+}
+
+function updateAI() {
+    if (player.hp <= 0) {
+        if (++gameOverTicks > 25) { depth = 1; player.hp = 100; player.weaponBonus=0; player.armorBonus=0; player.weaponName="Fists"; generateLevel(); gameOverTicks=0; }
+        return;
+    }
+
+    // TACTICAL DECISION MAKING
+    let target = null;
+    
+    // 1. If low HP, find closest potion or flee to stairs
+    if (player.hp < 35) {
+        player.state = "FLEEING";
+        target = entities.find(e => e.type === 'potion');
+        if (!target) target = findStairs();
+    } else {
+        player.state = "EXPLORING";
+        // Seek nearby equipment first
+        target = entities.find(e => e.type === 'weapon' || e.type === 'armor') || 
+                 entities.find(e => e.type === 'monster') || 
+                 findStairs();
+    }
+
+    if (target) {
+        let next = getPath(player.x, player.y, target.x, target.y);
+        if (next) {
+            let [nx, ny] = next;
+            let occupant = entities.find(e => e.x === nx && e.y === ny);
+            
+            if (occupant) {
+                if (occupant.type === 'monster') {
+                    // Attack logic
+                    let dmg = Math.max(1, (player.baseStr + player.weaponBonus) - (occupant.ac - 10));
+                    occupant.hp -= dmg;
+                    if (occupant.hp <= 0) {
+                        entities = entities.filter(e => e !== occupant);
+                        player.gold += 10;
+                        log.unshift(`Slew ${occupant.name}.`);
+                    }
+                } else {
+                    // Pickup logic
+                    if (occupant.type === 'weapon' && occupant.bonus > player.weaponBonus) {
+                        player.weaponBonus = occupant.bonus; player.weaponName = occupant.name;
+                        log.unshift(`Equipped ${occupant.name}.`);
+                    } else if (occupant.type === 'armor' && occupant.bonus > player.armorBonus) {
+                        player.armorBonus = occupant.bonus; player.armorName = occupant.name;
+                        log.unshift(`Donned ${occupant.name}.`);
+                    } else if (occupant.type === 'potion') {
+                        player.hp = Math.min(player.maxHp, player.hp + 40);
+                        log.unshift(`Healed with potion.`);
+                    }
+                    entities = entities.filter(e => e !== occupant);
+                }
+            } else {
+                player.x = nx; player.y = ny;
+                if (dungeon[ny][nx].type === 'stairs') { depth++; log.unshift(`Depth ${depth}...`); generateLevel(); }
+            }
+        }
+    }
+
+    // MONSTERS TURN
+    entities.forEach(m => {
+        if (m.type === 'monster') {
+            let dist = Math.hypot(m.x - player.x, m.y - player.y);
+            if (dist < 5) {
+                let mNext = getPath(m.x, m.y, player.x, player.y);
+                if (mNext) {
+                    if (mNext[0] === player.x && mNext[1] === player.y) {
+                        let dmg = Math.max(1, m.str - player.armorBonus);
+                        player.hp -= dmg;
+                        log.unshift(`${m.name} hits for ${dmg}!`);
+                    } else if (!entities.some(e => e.x === mNext[0] && e.y === mNext[1])) {
+                        m.x = mNext[0]; m.y = mNext[1];
+                    }
+                }
+            }
+        }
+    });
+}
+
+function findStairs() {
+    for(let y=0; y<rows; y++) for(let x=0; x<cols; x++) if(dungeon[y][x].type === 'stairs') return {x, y};
+    return null;
+}
+
+function draw() {
+    ctx.fillStyle = "#000"; ctx.fillRect(0, 0, width, height);
+    ctx.font = "bold 18px 'Courier New'";
+
+    // Render Map with "FOV"
+    for (let y = 0; y < rows; y++) {
+        for (let x = 0; x < cols; x++) {
+            let t = dungeon[y][x];
+            let dist = Math.hypot(x - player.x, y - player.y);
+            if (dist > 12) continue;
+            let opacity = 1 - (dist / 12);
+            ctx.fillStyle = t.type === 'wall' ? `rgba(85, 85, 85, ${opacity})` : `rgba(30, 30, 30, ${opacity})`;
+            ctx.fillText(t.char, x * TILE_SIZE, y * TILE_SIZE);
+        }
+    }
+
+    // Render Entities
+    entities.forEach(e => {
+        let dist = Math.hypot(e.x - player.x, e.y - player.y);
+        if (dist <= 12) {
+            ctx.fillStyle = e.color;
+            ctx.fillText(e.char, e.x * TILE_SIZE, e.y * TILE_SIZE);
+        }
+    });
+
+    // Render Player
+    if (player.hp > 0) {
+        ctx.fillStyle = player.color;
+        ctx.fillText(player.char, player.x * TILE_SIZE, player.y * TILE_SIZE);
+    }
+
+    // TERMINAL UI
+    ctx.fillStyle = "#111"; ctx.fillRect(0, 0, width, 55);
+    ctx.fillStyle = "#0f0";
+    ctx.fillText(`LVL: ${depth} | HP: ${Math.ceil(player.hp)} | STR: ${player.baseStr + player.weaponBonus} | AC: ${10 + player.armorBonus}`, 20, 25);
+    ctx.fillStyle = "#aaa";
+    ctx.font = "14px 'Courier New'";
+    ctx.fillText(`Wpn: ${player.weaponName} | Arm: ${player.armorName} | State: ${player.state}`, 20, 45);
+    ctx.fillStyle = "#55ff55";
+    ctx.fillText(`> ${log[0] || "Exploring..."}`, width - 350, 35);
+}
+
+window.addEventListener('resize', init);
+init();
+setInterval(() => { updateAI(); draw(); }, 180);
+</script>
+</body>
+</html>
