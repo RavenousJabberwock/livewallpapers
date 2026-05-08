@@ -1,0 +1,564 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>AI Neon Tetris – Synthwave CRT</title>
+<style>
+    html, body {
+        margin: 0;
+        padding: 0;
+        background: #000;
+        overflow: hidden;
+        height: 100%;
+        user-select: none;
+    }
+    canvas {
+        display: block;
+    }
+</style>
+</head>
+<body>
+
+<canvas id="game"></canvas>
+
+<script>
+/* ============================================================
+   NEON AI TETRIS – SYNTHWAVE CRT EDITION
+   ------------------------------------------------------------
+   * AI-driven Tetris w/ classic heuristics
+   * Rotates pieces and plays correctly
+   * Line clears & scoring
+   * Pixel-dissolve top-out → auto-restart
+   * Big neon next-piece preview (medium)
+   * Neon playfield outline
+   * Date/time in upper-right
+   * Score & lines in upper-left
+   * Layered HSL palette shifting
+   * Soft CRT bloom & animated scanlines
+   * Single lightweight file, vibe-coding friendly
+   ============================================================ */
+
+
+/* =============================
+   CANVAS SETUP
+   ============================= */
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+
+function resize() {
+    canvas.width = window.innerWidth;
+    canvas.height = window.innerHeight;
+}
+resize();
+window.addEventListener("resize", resize);
+
+
+/* =============================
+   TETRIS CONSTANTS & SHAPES
+   ============================= */
+const COLS = 10;
+const ROWS = 20;
+const EMPTY = 0;
+
+const SHAPES = {
+    I: [[[1,1,1,1]], [[1],[1],[1],[1]]],
+    O: [[[1,1],[1,1]]],
+    T: [
+        [[0,1,0],[1,1,1]],
+        [[1,0],[1,1],[1,0]],
+        [[1,1,1],[0,1,0]],
+        [[0,1],[1,1],[0,1]]
+    ],
+    S: [
+        [[0,1,1],[1,1,0]],
+        [[1,0],[1,1],[0,1]]
+    ],
+    Z: [
+        [[1,1,0],[0,1,1]],
+        [[0,1],[1,1],[1,0]]
+    ],
+    J: [
+        [[1,0,0],[1,1,1]],
+        [[1,1],[1,0],[1,0]],
+        [[1,1,1],[0,0,1]],
+        [[0,1],[0,1],[1,1]]
+    ],
+    L: [
+        [[0,0,1],[1,1,1]],
+        [[1,1],[0,1],[0,1]],
+        [[1,1,1],[1,0,0]],
+        [[1,0],[1,0],[1,1]]
+    ]
+};
+
+const PIECE_TYPES = Object.keys(SHAPES);
+
+
+/* =============================
+   GAME STATE
+   ============================= */
+let grid = createGrid();
+let currentPiece = null;
+let nextPiece = spawnPiece();
+let lastDrop = 0;
+let dropInterval = 260; // AI speed
+let score = 0;
+let lines = 0;
+let gameOver = false;
+let dissolveParticles = [];
+
+/* Palette shift variables */
+let bgHue = 0;
+let pieceHue = 200;
+let uiHue = 80;
+
+
+/* =============================
+   CREATE GRID
+   ============================= */
+function createGrid() {
+    return Array.from({length: ROWS}, () => Array(COLS).fill(EMPTY));
+}
+
+
+/* =============================
+   SPAWN PIECE
+   ============================= */
+function spawnPiece() {
+    return {
+        type: PIECE_TYPES[Math.floor(Math.random()*PIECE_TYPES.length)],
+        shapeIndex: 0,
+        shape: null,
+        row: 0,
+        col: 3
+    };
+}
+
+
+/* =============================
+   ROTATION
+   ============================= */
+function withRotation(p, times = 1) {
+    let np = {...p};
+    for (let i = 0; i < times; i++) {
+        const nextIndex = (np.shapeIndex + 1) % SHAPES[np.type].length;
+        np.shapeIndex = nextIndex;
+        np.shape = SHAPES[np.type][nextIndex];
+    }
+    return np;
+}
+
+
+/* =============================
+   COLLISION CHECK
+   ============================= */
+function collide(p, g) {
+    let s = p.shape;
+    for (let r = 0; r < s.length; r++) {
+        for (let c = 0; c < s[r].length; c++) {
+            if (s[r][c]) {
+                let nr = p.row + r;
+                let nc = p.col + c;
+                if (nr < 0 || nr >= ROWS || nc < 0 || nc >= COLS || g[nr][nc])
+                    return true;
+            }
+        }
+    }
+    return false;
+}
+
+
+/* =============================
+   PLACE PIECE
+   ============================= */
+function placePiece(p, g = grid) {
+    let s = p.shape;
+    for (let r = 0; r < s.length; r++) {
+        for (let c = 0; c < s[r].length; c++) {
+            if (s[r][c]) g[p.row + r][p.col + c] = 1;
+        }
+    }
+}
+
+
+/* =============================
+   CLEAR LINES + SCORING
+   ============================= */
+function clearLines() {
+    let cleared = 0;
+    for (let r = ROWS - 1; r >= 0; r--) {
+        if (grid[r].every(v => v !== EMPTY)) {
+            grid.splice(r,1);
+            grid.unshift(Array(COLS).fill(EMPTY));
+            cleared++;
+            r++;
+        }
+    }
+    if (cleared > 0) {
+        score += [0, 40, 100, 300, 1200][cleared];
+        lines += cleared;
+    }
+}
+
+
+/* =============================
+   AI HEURISTICS
+   ============================= */
+function evaluateGrid(g, linesCleared) {
+    let heights = Array(COLS).fill(0);
+    let holes = 0;
+
+    for (let c = 0; c < COLS; c++) {
+        let foundBlock = false;
+        for (let r = 0; r < ROWS; r++) {
+            if (g[r][c]) {
+                if (!foundBlock) {
+                    heights[c] = ROWS - r;
+                    foundBlock = true;
+                }
+            } else if (foundBlock) {
+                holes++;
+            }
+        }
+    }
+
+    let bumpiness = 0;
+    for (let c = 0; c < COLS - 1; c++)
+        bumpiness += Math.abs(heights[c] - heights[c+1]);
+
+    return (
+        linesCleared * 1.0 +
+        -0.4 * heights.reduce((a,b)=>a+b,0) +
+        -0.7 * holes +
+        -0.3 * bumpiness
+    );
+}
+
+
+/* =============================
+   AI MOVE SEARCH
+   ============================= */
+function findBestMove(piece) {
+    let best = null;
+    let bestScore = -Infinity;
+
+    for (let rot = 0; rot < SHAPES[piece.type].length; rot++) {
+        let rp = withRotation(piece, rot);
+        for (let c = -3; c < COLS; c++) {
+
+            let test = {...rp, col: c, row: 0};
+            if (collide(test, grid)) continue;
+
+            // Drop it
+            while (!collide(test, grid)) test.row++;
+            test.row--;
+
+            // Clone grid
+            let g = grid.map(r => r.slice());
+            placePiece(test, g);
+
+            // Count lines
+            let lc = g.filter(r => r.every(v => v)).length;
+
+            let score = evaluateGrid(g, lc);
+            if (score > bestScore) {
+                bestScore = score;
+                best = {...test, shapeIndex: rp.shapeIndex, shape: rp.shape};
+            }
+        }
+    }
+    return best;
+}
+
+
+/* =============================
+   PIXEL DISSOLVE ANIMATION
+   ============================= */
+function triggerDissolve() {
+    dissolveParticles = [];
+    // create particles from every filled cell
+    for (let r = 0; r < ROWS; r++) {
+        for (let c = 0; c < COLS; c++) {
+            if (grid[r][c]) {
+                dissolveParticles.push({
+                    x: c, y: r,
+                    vx: (Math.random()-0.5)*4,
+                    vy: (Math.random()-0.5)*4,
+                    life: Math.random()*40+40
+                });
+            }
+        }
+    }
+    gameOver = true;
+}
+
+
+/* =============================
+   GAME UPDATE LOOP
+   ============================= */
+function update(t) {
+    if (gameOver) {
+        updateDissolve();
+        return;
+    }
+
+    if (!currentPiece) {
+        currentPiece = nextPiece;
+        currentPiece.shape = SHAPES[currentPiece.type][0];
+        currentPiece.shapeIndex = 0;
+        currentPiece.row = 0;
+        currentPiece.col = 3;
+
+        nextPiece = spawnPiece();
+
+        // Top-out check
+        if (collide(currentPiece, grid)) {
+            triggerDissolve();
+            return;
+        }
+    }
+
+    let best = findBestMove(currentPiece);
+
+    // Rotate toward target orientation
+    if (best.shapeIndex !== currentPiece.shapeIndex) {
+        currentPiece = withRotation(currentPiece, 1);
+    }
+
+    // Move horizontally
+    if (best.col > currentPiece.col) currentPiece.col++;
+    else if (best.col < currentPiece.col) currentPiece.col--;
+
+    // Gravity
+    if (t - lastDrop > dropInterval) {
+        currentPiece.row++;
+        if (collide(currentPiece, grid)) {
+            currentPiece.row--;
+            placePiece(currentPiece);
+            clearLines();
+            currentPiece = null;
+        }
+        lastDrop = t;
+    }
+}
+
+
+/* =============================
+   UPDATE DISSOLVE PARTICLES
+   ============================= */
+let restartTimer = 0;
+
+function updateDissolve() {
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+    drawBackgroundGlow();
+    drawScanlines();
+
+    // Update & draw particles
+    dissolveParticles.forEach(p => {
+        p.x += p.vx * 0.1;
+        p.y += p.vy * 0.1;
+        p.life--;
+        drawDissolveParticle(p);
+    });
+
+    dissolveParticles = dissolveParticles.filter(p => p.life > 0);
+
+    restartTimer++;
+    if (restartTimer > 80) {
+        // Reset game
+        grid = createGrid();
+        currentPiece = null;
+        nextPiece = spawnPiece();
+        score = 0;
+        lines = 0;
+        gameOver = false;
+        restartTimer = 0;
+    }
+}
+
+
+/* =============================
+   DRAW DISSOLVE PARTICLE
+   ============================= */
+function drawDissolveParticle(p) {
+    const size = Math.floor(Math.min(canvas.width/COLS, canvas.height/ROWS));
+    let px = p.x * size + (canvas.width - COLS*size)/2;
+    let py = p.y * size + (canvas.height - ROWS*size)/2;
+
+    ctx.fillStyle = `hsla(${pieceHue}, 100%, 60%, ${p.life/80})`;
+    ctx.fillRect(px, py, size*0.4, size*0.4);
+}
+
+
+/* =============================
+   MAIN DRAW LOOP
+   ============================= */
+function draw() {
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+
+    // Scaling
+    const blockSize = Math.floor(Math.min(canvas.width / COLS, canvas.height / ROWS));
+    const offsetX = (canvas.width - COLS * blockSize) / 2;
+    const offsetY = (canvas.height - ROWS * blockSize) / 2;
+
+    // Palette shifts
+    bgHue = (bgHue + 0.02) % 360;
+    pieceHue = (pieceHue + 0.4) % 360;
+    uiHue = (uiHue + 1.2) % 360;
+
+    drawBackgroundGlow();
+
+    // Neon outline of playfield
+    ctx.strokeStyle = `hsl(${uiHue}, 100%, 60%)`;
+    ctx.lineWidth = 4;
+    ctx.strokeRect(offsetX - 4, offsetY - 4, COLS*blockSize + 8, ROWS*blockSize + 8);
+
+    // Draw grid blocks
+    for (let r = 0; r < ROWS; r++)
+        for (let c = 0; c < COLS; c++)
+            if (grid[r][c])
+                drawBlock(c, r, blockSize, offsetX, offsetY);
+
+    // Draw current piece
+    if (currentPiece)
+        for (let r = 0; r < currentPiece.shape.length; r++)
+            for (let c = 0; c < currentPiece.shape[r].length; c++)
+                if (currentPiece.shape[r][c])
+                    drawBlock(currentPiece.col + c, currentPiece.row + r, blockSize, offsetX, offsetY);
+
+    // Next-piece preview
+    drawNextPiece(blockSize, offsetX, offsetY);
+
+    // Score + Lines
+    ctx.fillStyle = `hsl(${uiHue}, 100%, 80%)`;
+    ctx.font = "24px monospace";
+    ctx.fillText(`Score: ${score}`, offsetX, offsetY - 20);
+    ctx.fillText(`Lines: ${lines}`, offsetX, offsetY + 10 - 20);
+
+    // Date/Time upper-right
+    drawDateTime();
+
+    drawScanlines();
+}
+
+
+/* =============================
+   DRAW BLOCK WITH NEON BLOOM
+   ============================= */
+function drawBlock(x, y, size, ox, oy) {
+    let px = ox + x * size;
+    let py = oy + y * size;
+
+    // glow
+    ctx.fillStyle = `hsla(${pieceHue}, 100%, 50%, 0.15)`;
+    ctx.filter = "blur(12px)";
+    ctx.fillRect(px, py, size, size);
+
+    // core
+    ctx.filter = "none";
+    ctx.fillStyle = `hsl(${pieceHue}, 100%, 60%)`;
+    ctx.fillRect(px, py, size, size);
+
+    // outline
+    ctx.strokeStyle = `hsl(${pieceHue}, 100%, 80%)`;
+    ctx.lineWidth = 2;
+    ctx.strokeRect(px+2, py+2, size-4, size-4);
+}
+
+
+/* =============================
+   DRAW NEXT PIECE (big neon)
+   ============================= */
+function drawNextPiece(blockSize, offsetX, offsetY) {
+    // Medium size: about 3 blocks tall
+    let previewSize = blockSize * 0.7;
+    let px = offsetX + COLS*blockSize + 40;
+    let py = offsetY + 20;
+
+    let shape = SHAPES[nextPiece.type][0];
+
+    for (let r = 0; r < shape.length; r++)
+        for (let c = 0; c < shape[r].length; c++)
+            if (shape[r][c]) {
+                let bx = px + c * previewSize;
+                let by = py + r * previewSize;
+
+                // glow
+                ctx.fillStyle = `hsla(${pieceHue},100%,50%,0.2)`;
+                ctx.filter = "blur(10px)";
+                ctx.fillRect(bx, by, previewSize, previewSize);
+
+                // core
+                ctx.filter = "none";
+                ctx.fillStyle = `hsl(${pieceHue},100%,60%)`;
+                ctx.fillRect(bx, by, previewSize, previewSize);
+
+                // outline
+                ctx.strokeStyle = `hsl(${pieceHue},100%,85%)`;
+                ctx.lineWidth = 2;
+                ctx.strokeRect(bx+2, by+2, previewSize-4, previewSize-4);
+            }
+}
+
+
+/* =============================
+   DATE/TIME (upper-right)
+   ============================= */
+function drawDateTime() {
+    const now = new Date();
+    const text = now.toLocaleString();
+
+    ctx.fillStyle = `hsl(${uiHue}, 100%, 80%)`;
+    ctx.font = "20px monospace";
+
+    const metrics = ctx.measureText(text);
+    ctx.fillText(text, canvas.width - metrics.width - 20, 30);
+}
+
+
+/* =============================
+   BACKGROUND GLOW
+   ============================= */
+function drawBackgroundGlow() {
+    let g = ctx.createRadialGradient(
+        canvas.width/2, canvas.height/2, canvas.width*0.1,
+        canvas.width/2, canvas.height/2, canvas.width*0.8
+    );
+    g.addColorStop(0, `hsla(${bgHue},100%,10%,0.4)`);
+    g.addColorStop(1, "#000");
+    ctx.fillStyle = g;
+    ctx.fillRect(0,0,canvas.width,canvas.height);
+}
+
+
+/* =============================
+   SCANLINES
+   ============================= */
+let scanOffset = 0;
+
+function drawScanlines() {
+    const spacing = 3;
+    const intensity = 0.06;
+
+    scanOffset = (scanOffset + 0.5) % spacing;
+    ctx.fillStyle = `rgba(255,255,255,${intensity})`;
+
+    for (let y = scanOffset; y < canvas.height; y += spacing)
+        ctx.fillRect(0, y, canvas.width, 1);
+}
+
+
+/* =============================
+   MAIN LOOP
+   ============================= */
+function loop(t) {
+    update(t);
+    draw();
+    requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+</script>
+
+</body>
+</html>
